@@ -6,9 +6,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
-from mesh import Mesh, MeshError, RegionConflict, export_region, load
+from mesh import (Mesh, MeshError, MeshStore, RegionConflict, SeamConflict,
+                  StaleEdit, export_region, load)
 from sample import FACES, VERTICES, scan
 
 PROJECT = Path(__file__).resolve().parent
@@ -299,6 +301,351 @@ class RegionTests(unittest.TestCase):
         self.assertEqual(report['vertices'], 100_000)
         # The delivered file reloads exactly and remains little endian.
         self.assertTrue(report['reload_ok'])
+
+
+
+class MemoryDevice:
+    """A 1,024 x 4 KiB block device with whole-block writes and counters."""
+
+    def __init__(self):
+        self.blocks = [bytearray(4096) for _ in range(1024)]
+        self.writes = 0
+        self.syncs = 0
+        self.fail = None
+        self.hook = None
+
+    def read(self, block):
+        if self.fail == 'read':
+            self.fail = None
+            raise OSError('device read failed')
+        return bytes(self.blocks[block])
+
+    def write(self, block, data):
+        self.writes += 1
+        self.blocks[block][:] = data
+        if self.hook is not None:
+            self.hook(block, self.writes)
+        if self.fail == 'write':
+            self.fail = None
+            raise OSError('device write failed')
+
+    def sync(self):
+        self.syncs += 1
+        if self.fail == 'sync':
+            self.fail = None
+            raise OSError('device sync failed')
+
+
+def _coordinates(vertices, triangle):
+    return tuple(vertices[i] for i in triangle)
+
+
+def store_scan(device, faces=None):
+    if faces is None:
+        # Face 0, face 1 and face 2 start apart from one another.
+        faces = [(0, 1, 2), (3, 4, 5), (5, 6, 7)]
+    vertices = [(float(i), 0.0, 0.0) for i in range(9)]
+    return MeshStore.create(device, BytesIO(build_ply('<', vertices, faces)))
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.device = MemoryDevice()
+        self.store = store_scan(self.device)
+        self.vertices = [(float(i), 0.0, 0.0) for i in range(9)]
+
+    def test_unpin_ends_the_review_and_persists(self):
+        self.store.pin()
+        fixed = self.store.read_faces([0, 1], fixed=True)
+        self.assertIsNone(self.store.unpin())
+        with self.assertRaises(MeshError):
+            self.store.read_faces([0], fixed=True)
+        reopened = MeshStore.open(self.device)
+        with self.assertRaises(MeshError):
+            reopened.read_faces([0], fixed=True)
+        self.assertEqual(reopened.read_faces([0, 1]), fixed)
+        # A later pin fixes the then-current mesh, not the old reference.
+        self.assertIsNone(self.store.apply([(0, (0, 1, 2), (0, 2, 1))]))
+        self.store.pin()
+        self.assertEqual(self.store.read_faces([0], fixed=True)[0][0],
+                         (0, 2, 1))
+
+    def test_create_validates_the_whole_ply(self):
+        with self.assertRaises(MeshError):
+            MeshStore.create(MemoryDevice(), BytesIO(b'not a ply'))
+        with self.assertRaises(MeshError):
+            MeshStore.create(MemoryDevice(), BytesIO(scan(face=(0, 2, 4))))
+        with self.assertRaises(MeshError):
+            MeshStore.create(MemoryDevice(), BytesIO(scan() + b'x'))
+        # A rejected intake never becomes an openable workspace.
+        with self.assertRaises(MeshError):
+            MeshStore.open(MemoryDevice())
+
+    def test_create_rejects_non_manifold_intake(self):
+        for faces in (((0, 1, 2), (0, 1, 3)),
+                      ((0, 1, 2), (1, 0, 3), (0, 1, 4))):
+            with self.subTest(faces=faces), self.assertRaises(SeamConflict):
+                store_scan(MemoryDevice(), faces)
+
+    def test_pin_and_reading_a_fixed_reference(self):
+        self.assertRaises(MeshError, self.store.read_faces, [0], fixed=True)
+        self.store.pin()
+        fixed = self.store.read_faces([0, 1, 2], fixed=True)
+        self.assertEqual(fixed, self.store.read_faces([0, 1, 2]))
+        self.assertIsNone(self.store.apply([(1, (3, 4, 5), (0, 2, 4))]))
+        # Repeated pins keep the original reference.
+        self.store.pin()
+        self.assertEqual(self.store.read_faces([0, 1, 2], fixed=True), fixed)
+        self.assertEqual(self.store.read_faces([1])[0][0], (0, 2, 4))
+        reopened = MeshStore.open(self.device)
+        self.assertEqual(reopened.read_faces([0, 1], fixed=True), fixed[:2])
+        self.assertEqual(reopened.read_faces([0, 1]), self.store.read_faces([0, 1]))
+
+    def test_read_faces_shape_order_and_limits(self):
+        result = self.store.read_faces([2, 0])
+        self.assertEqual(result[0], ((5, 6, 7), _coordinates(self.vertices, (5, 6, 7))))
+        self.assertEqual(result[1], ((0, 1, 2), _coordinates(self.vertices, (0, 1, 2))))
+        for bad in ([9], [-1], [0] * 33, ['0'], [True]):
+            with self.subTest(bad=bad), self.assertRaises(MeshError):
+                self.store.read_faces(bad)
+        self.assertEqual(len(self.store.read_faces([0, 1])), 2)
+
+    def test_stale_edit_leaves_the_workspace_unchanged(self):
+        before = self.store.read_faces([0])
+        with self.assertRaises(StaleEdit):
+            self.store.apply([(0, (0, 2, 1), (0, 1, 8))])
+        self.assertEqual(self.store.read_faces([0]), before)
+        self.assertIsNone(self.store.apply([(0, (0, 1, 2), (0, 1, 8))]))
+
+    def test_seam_conflict_rejects_the_whole_batch(self):
+        # Face 1 moves onto edge (0, 2) beside face 0: that edge now has two
+        # faces, face 0 traversing 2->0 and face 1 traversing 0->2.
+        self.assertIsNone(self.store.apply([(1, (3, 4, 5), (0, 2, 4))]))
+        before = self.store.read_faces([0, 1, 2])
+        # Another face on the same edge would be a third user: reject alone.
+        with self.assertRaises(SeamConflict):
+            self.store.apply([(2, (5, 6, 7), (2, 0, 7))])
+        self.assertEqual(self.store.read_faces([0, 1, 2]), before)
+        # Carrying the removal of the competing face in the same batch is the
+        # acceptance case: the final mesh has exactly the two opposite users.
+        self.assertIsNone(self.store.apply(
+            [(2, (5, 6, 7), (2, 0, 7)), (0, (0, 1, 2), (0, 1, 3))]))
+        self.assertEqual(self.store.read_faces([0])[0][0], (0, 1, 3))
+        self.assertEqual(self.store.read_faces([2])[0][0], (2, 0, 7))
+        self.assertEqual(self.store.read_faces([1])[0][0], (0, 2, 4))
+
+    def test_edit_validation(self):
+        for edits in ([], [(0, (0, 1, 2), (0, 1, 3))] * 2,
+                      [(0, (0, 1, 2), (0, 1, 0))],
+                      [(0, (0, 1, 2), (0, 1, 9))],
+                      [(-1, (0, 1, 2), (0, 1, 3))],
+                      [(0, (0, 1, 2), (0, 1, 3, 4))]):
+            with self.subTest(edits=edits), self.assertRaises(MeshError):
+                self.store.apply(edits)
+        self.assertIsNone(self.store.apply([(1, (3, 4, 5), (0, 2, 4))]))
+        with self.assertRaises(SeamConflict):
+            self.store.apply([(2, (5, 6, 7), (0, 2, 7))])
+
+    def test_reopened_read_only_instance(self):
+        self.store.pin()
+        fixed = self.store.read_faces([0, 1], fixed=True)
+        reader = MeshStore.open(self.device)
+        self.assertFalse(reader.writable)
+        self.assertEqual(reader.read_faces([0, 1], fixed=True), fixed)
+        self.assertIsNone(self.store.apply([(0, (0, 1, 2), (0, 1, 8))]))
+        self.assertEqual(reader.read_faces([0], fixed=True), (fixed[0],))
+        self.assertEqual(reader.read_faces([0])[0][0], (0, 1, 8))
+        with self.assertRaises(MeshError):
+            reader.apply([(1, (3, 4, 5), (0, 2, 4))])
+        with self.assertRaises(MeshError):
+            reader.pin()
+
+    def test_batch_writes_stay_bounded_across_face_blocks(self):
+        # 16,000 lone triangles span 32 face blocks (511 rows each).
+        count = 16000
+        vertices = [(float(i), 0.0, 0.0) for i in range(3 * count)]
+        faces = [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(count)]
+        device = MemoryDevice()
+        store = MeshStore.create(device, BytesIO(build_ply('<', vertices, faces)))
+        store.pin()
+        ids = [stride * 511 + 200 for stride in range(31)]
+        before = store.read_faces(ids, fixed=True)
+        edits = []
+        for face, (triangle, _coordinates) in zip(ids, before):
+            edits.append((face, triangle,
+                          (triangle[1], triangle[2], triangle[0])))
+        device.writes = 0
+        self.assertIsNone(store.apply(edits))
+        # One untouched-bank block per touched face block, plus the
+        # generation record and the publishing descriptor.
+        self.assertEqual(device.writes, 31 + 2)
+        self.assertLessEqual(device.writes, 80)
+        self.assertEqual(store.read_faces(ids, fixed=True), before)
+        self.assertEqual([row[0] for row in store.read_faces(ids)],
+                         [edit[2] for edit in edits])
+        reopened = MeshStore.open(device)
+        self.assertEqual(reopened.read_faces(ids, fixed=True), before)
+        self.assertEqual([row[0] for row in reopened.read_faces(ids)],
+                         [edit[2] for edit in edits])
+
+    def test_apply_device_writes_are_bounded(self):
+        # One two-face touch, then a 32-face batch, each under the 80 write cap.
+        ds = MemoryDevice()
+        faces = [(0, 1, 2)] + [(3 * i + 3, 3 * i + 4, 3 * i + 5) for i in range(40)]
+        vertices = [(float(i), 0.0, 0.0) for i in range(3 * 41 + 2)]
+        s = MeshStore.create(ds, BytesIO(build_ply('<', vertices, faces)))
+        ds.writes = 0
+        self.assertIsNone(s.apply([(0, (0, 1, 2), (0, 1, 5))]))
+        self.assertLessEqual(ds.writes, 80)
+        ds.writes = 0
+        edits = []
+        for face in range(1, 33):
+            tri = (3 * (face - 1) + 3, 3 * (face - 1) + 4, 3 * (face - 1) + 5)
+            edits.append((face, tri, (tri[1], tri[2], tri[0])))
+        self.assertIsNone(s.apply(edits))
+        self.assertLessEqual(ds.writes, 80)
+
+
+def wide_ply(count=600, order='<'):
+    vertices = [(float(i), 0.0, 0.0) for i in range(3 * count)]
+    faces = [(3 * i, 3 * i + 1, 3 * i + 2) for i in range(count)]
+    return build_ply(order, vertices, faces)
+
+
+class InterruptTests(unittest.TestCase):
+    """A writer frozen after a device write must not corrupt either version."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.device_path = str(self.dir / 'device.bin')
+        self.scan = wide_ply()
+        self.scan_path = self.dir / 'scan.ply'
+        self.scan_path.write_bytes(self.scan)
+        self._load_into(self.device_path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, *args):
+        proc = subprocess.run(
+            [sys.executable, '-I', str(PROJECT / '_store_driver.py'),
+             str(PROJECT), *map(str, args)],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def _load_into(self, device_path):
+        out = self._run('load', str(device_path), str(self.scan_path))
+        self.assertEqual(json.loads(out),
+                         {'vertex_count': 1800, 'face_count': 600})
+
+    def _dump(self, device_path, ids, fixed=False):
+        args = ['dump', str(device_path), json.dumps(ids)]
+        if fixed:
+            args.append('fixed')
+        return json.loads(self._run(*args))
+
+    @staticmethod
+    def _batch(before, new):
+        return [[0, before[0][0], new[0]],
+                [511, before[511][0], new[511]]]
+
+    def test_confirmed_batch_and_reference_survive_forced_termination(self):
+        before = {i: self._dump(self.device_path, [0, 511])[str(i)]
+                  for i in (0, 511)}
+        new = {0: [0, 2, 1], 511: [1533, 1535, 1534]}
+        self.assertEqual(len(self._dump(self.device_path, [0, 511])), 2)
+        first = self._run('edit', self.device_path,
+                          json.dumps(self._batch(before, new)),
+                          json.dumps([0, 511]))
+        self.assertEqual(json.loads(first)['0'], new[0])
+        # The confirmed batch already returned; forcibly stop a fresh process
+        # and reopen the same device: the commit and the reference persist.
+        proc = subprocess.Popen(
+            [sys.executable, '-I', str(PROJECT / '_store_driver.py'),
+             str(PROJECT), 'dump', self.device_path, json.dumps([0, 511])],
+            stdout=subprocess.DEVNULL)
+        proc.kill()
+        proc.communicate()
+        after = self._dump(self.device_path, [0, 511])
+        self.assertEqual(after['0'][0], new[0])
+        self.assertEqual(after['511'][0], new[511])
+        self.assertNotEqual(after['0'][0], before[0][0])
+        fixed = self._dump(self.device_path, [0, 511], fixed=True)
+        self.assertEqual(fixed['0'][0], before[0][0])
+        self.assertEqual(fixed['511'][0], before[511][0])
+
+    def test_frozen_writer_leaves_no_mixed_version(self):
+        before = {i: self._dump(self.device_path, [0, 511])[str(i)]
+                  for i in (0, 511)}
+        new = {0: [0, 2, 1], 511: [1533, 1535, 1534]}
+        for stop_after in (1, 2, 3, 4):
+            with self.subTest(stop_after=stop_after):
+                # A fresh workspace for every stop point: prior recoveries
+                # would change the pool state the writer sees.
+                copy = str(self.dir / ('device-%d.bin' % stop_after))
+                Path(copy).write_bytes(Path(self.device_path).read_bytes())
+                self._load_into(copy)
+                marker = self.dir / ('stopped-%d.marker' % stop_after)
+                marker.write_text('')
+                args = ['edit', copy, json.dumps(self._batch(before, new)),
+                        json.dumps([0, 511]), stop_after, str(marker)]
+                proc = subprocess.Popen(
+                    [sys.executable, '-I', str(PROJECT / '_store_driver.py'),
+                     str(PROJECT), *map(str, args)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True)
+                deadline = time.time() + 30
+                count = None
+                while time.time() < deadline:
+                    try:
+                        count = int(marker.read_text().strip())
+                    except ValueError:
+                        time.sleep(0.01)
+                        continue
+                    break
+                if count is None:
+                    proc.kill()
+                    proc.communicate()
+                    self.fail('writer never reached the requested stop')
+                # The independent reader sees a complete pinned reference
+                # and a complete current version, never a half-applied pair.
+                current = self._dump(copy, [0, 511])
+                # Batch writes: touched block 0, touched block 1, the
+                # generation record, then the descriptor that publishes both.
+                published = count >= 4
+                self.assertEqual(current['0'][0],
+                                 new[0] if published else before[0][0])
+                self.assertEqual(current['511'][0],
+                                 new[511] if published else before[511][0])
+                fixed = self._dump(copy, [0, 511], fixed=True)
+                self.assertEqual(fixed['0'][0], before[0][0])
+                self.assertEqual(fixed['511'][0], before[511][0])
+                proc.kill()
+                proc.communicate()
+                pair = tuple(self._dump(copy, [0, 511])[str(i)][0]
+                             for i in (0, 511))
+                self.assertIn(pair, ((before[0][0], before[511][0]),
+                                     (new[0], new[511])))
+                self.assertEqual(self._dump(copy, [0, 511],
+                                            fixed=True)['0'][0],
+                                 before[0][0])
+                # The reopened workspace stays writable for the next fix.
+                out = self._run('edit', copy, json.dumps(
+                    [[0, pair[0], before[0][0]]]), json.dumps([0]))
+                self.assertEqual(json.loads(out)['0'], before[0][0])
+
+    def test_apply_write_budget_for_the_reviewed_batches(self):
+        rows = self._dump(self.device_path, list(range(32)))
+        edits = []
+        for face in range(32):
+            tri = rows[str(face)][0]
+            edits.append([face, tri, [tri[1], tri[2], tri[0]]])
+        out = self._run('edit', self.device_path, json.dumps(edits),
+                        json.dumps(list(range(32))))
+        for face in range(32):
+            self.assertEqual(json.loads(out)[str(face)], edits[face][2])
 
 
 def _replace_last_face(raw, triangle):
